@@ -29,10 +29,20 @@ jobs:
         shell: pwsh
         run: |
           Compress-Archive -Path "desktop/dist/Safelight/*" -DestinationPath "Safelight-4.3.0-Windows-x64.zip" -Force
+      - name: Create complete source build kit
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "Safelight-4.3.0-Build-Kit/desktop" | Out-Null
+          Copy-Item "Safelight_AMOLED_4.3.py" "Safelight-4.3.0-Build-Kit/"
+          Copy-Item "BUILD_SAFELIGHT_EXE.bat" "Safelight-4.3.0-Build-Kit/"
+          Copy-Item "desktop/*" "Safelight-4.3.0-Build-Kit/desktop/" -Recurse -Force
+          Compress-Archive -Path "Safelight-4.3.0-Build-Kit/*" -DestinationPath "Safelight-4.3.0-Build-Kit.zip" -Force
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: Safelight-4.3.0-Windows-x64
-          path: Safelight-4.3.0-Windows-x64.zip
+          path: |
+            Safelight-4.3.0-Windows-x64.zip
+            Safelight-4.3.0-Build-Kit.zip
           if-no-files-found: error
           retention-days: 30
