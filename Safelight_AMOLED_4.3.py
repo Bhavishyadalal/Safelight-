@@ -51,7 +51,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "Safelight"
-APP_VERSION = "4.3.0 AMOLED Edition"
+APP_VERSION = "4.4.0 AMOLED Edition"
 
 # ---------------------------------------------------------------------------
 # Optional Pillow
@@ -72,7 +72,15 @@ except Exception:  # noqa: BLE001
 # Paths & constants
 # ---------------------------------------------------------------------------
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-DATA_DIR = APP_DIR / "safelight_data"
+# Installed Windows builds keep mutable data outside Program Files.
+# This keeps engine downloads, settings, history and outputs writable.
+if os.environ.get("SAFELIGHT_DATA_DIR"):
+    DATA_DIR = Path(os.environ["SAFELIGHT_DATA_DIR"]).expanduser().resolve()
+elif getattr(sys, "frozen", False) and os.name == "nt":
+    _local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    DATA_DIR = _local_app_data / "Safelight" / "data"
+else:
+    DATA_DIR = APP_DIR / "safelight_data"
 ENGINE_DIR = DATA_DIR / "engine"
 UPLOAD_DIR = DATA_DIR / "source"
 OUTPUT_DIR = DATA_DIR / "upscaled"
