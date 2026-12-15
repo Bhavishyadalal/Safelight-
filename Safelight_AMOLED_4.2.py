@@ -5,7 +5,7 @@
   SAFELIGHT  -  a local darkroom for Real-ESRGAN image upscaling
 ===============================================================================
 
-  Run:      python Safelight_Image_Only.py
+  Run:      python Safelight_AMOLED_4.3.py
 
   What happens:
       1. A tiny local web server starts (standard library only).
@@ -51,7 +51,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "Safelight"
-APP_VERSION = "4.2.0 AMOLED Edition"
+APP_VERSION = "4.3.0 AMOLED Edition"
 
 # ---------------------------------------------------------------------------
 # Optional Pillow
@@ -78,6 +78,7 @@ UPLOAD_DIR = DATA_DIR / "source"
 OUTPUT_DIR = DATA_DIR / "upscaled"
 THUMB_DIR = DATA_DIR / "thumbs"
 CONFIG_PATH = DATA_DIR / "settings.json"
+STATS_PATH = DATA_DIR / "stats.json"
 PRESET_PATH = DATA_DIR / "presets.json"
 HISTORY_PATH = DATA_DIR / "history.json"
 LOG_PATH = DATA_DIR / "session.log"
@@ -94,7 +95,7 @@ ENGINE_ZIPS = {
 
 ALLOWED_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".avif", ".heic", ".heif", ".jxl"}
 ENGINE_NATIVE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
-MAX_UPLOAD_MB = 256
+MAX_UPLOAD_MB = 128
 MAX_LOG_LINES = 4000
 MAX_TARGET_PIXELS = 250_000_000
 MAX_WORK_PIXELS = 300_000_000
@@ -298,21 +299,24 @@ def log(message, level="info", source="app", job=None):
 
 
 def broadcast(kind, payload):
-    """Fan an event out to all server-sent-event listeners."""
+    """Fan events out; ask lagging clients to refresh instead of silently detaching."""
     msg = json.dumps({"kind": kind, "data": payload})
-    dead = []
     with SUB_LOCK:
         subs = list(SUBSCRIBERS)
     for q in subs:
         try:
             q.put_nowait(msg)
         except queue.Full:
-            dead.append(q)
-    if dead:
-        with SUB_LOCK:
-            for q in dead:
-                if q in SUBSCRIBERS:
-                    SUBSCRIBERS.remove(q)
+            # A slow tab must not remain connected while permanently missing updates.
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(json.dumps({"kind": "resync", "data": {}}))
+            except queue.Full:
+                pass
 
 
 def push_job(job):
@@ -326,6 +330,7 @@ def push_engine():
 
 
 def push_stats():
+    write_json(STATS_PATH, STATS)
     broadcast("stats", stats_payload())
 
 
@@ -451,12 +456,23 @@ def load_state_from_disk():
         if isinstance(saved_presets, list) else []
     history = read_json(HISTORY_PATH, [])
     HISTORY = [h for h in history if isinstance(h, dict)][-400:] if isinstance(history, list) else []
-    for h in HISTORY:
-        STATS["images"] += 1
-        for key in ("pixels_in", "pixels_out", "seconds", "bytes_out"):
-            value = h.get(key, 0)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                STATS[key] += value
+    saved_stats = read_json(STATS_PATH, None)
+    stat_keys = ("images", "pixels_in", "pixels_out", "seconds", "bytes_out", "failures")
+    if isinstance(saved_stats, dict) and all(
+        isinstance(saved_stats.get(k), (int, float)) and not isinstance(saved_stats.get(k), bool)
+        for k in stat_keys
+    ):
+        for key in stat_keys:
+            STATS[key] = saved_stats[key]
+    else:
+        # Migrate older installs once; future totals are independent of the capped history.
+        STATS["images"] = len(HISTORY)
+        for h in HISTORY:
+            for key in ("pixels_in", "pixels_out", "seconds", "bytes_out"):
+                value = h.get(key, 0)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    STATS[key] += value
+        write_json(STATS_PATH, STATS)
 
 
 def record_history(job):
@@ -931,26 +947,31 @@ def setup_engine():
 #  PIPELINE: plan passes, run the engine, post-process
 # ===========================================================================
 def plan_passes(model, target_scale):
-    """
-    Work out how to reach the requested enlargement.
-    Prefer fewer passes and the smallest overshoot (e.g. 2x then 3x for
-    6x, not 4x then 4x). A 4x-only model reaching 8x still needs 16x.
-    """
-    from itertools import product
-    native = sorted(set(model["scales"]))
+    """Find the fewest native AI passes that meet the requested enlargement."""
+    native = sorted(set(int(x) for x in model.get("scales", []) if int(x) >= 2))
     if not native:
         raise ValueError("Selected model has no supported scaling factors")
-    for number in (1, 2, 3):
+    target = max(2, int(math.ceil(float(target_scale))))
+    frontier = {1: []}
+    # Deduplicate equal products to avoid exponential permutation growth.
+    for _ in range(16):
+        next_frontier = {}
         suitable = []
-        for candidate in product(native, repeat=number):
-            reached = math.prod(candidate)
-            if reached >= target_scale:
-                suitable.append((reached, candidate))
+        for reached_so_far, path in frontier.items():
+            for factor in native:
+                reached = reached_so_far * factor
+                candidate = path + [factor]
+                if reached >= target:
+                    suitable.append((reached, tuple(candidate)))
+                elif reached not in next_frontier or tuple(candidate) < tuple(next_frontier[reached]):
+                    next_frontier[reached] = candidate
         if suitable:
-            reached, passes = min(suitable)
-            return list(passes), target_scale / reached
-    passes = [native[-1]] * 3
-    return passes, target_scale / math.prod(passes)
+            reached, passes = min(suitable, key=lambda item: (len(item[1]), item[0], item[1]))
+            return list(passes), target / reached
+        frontier = next_frontier
+        if not frontier:
+            break
+    raise ValueError("Requested enlargement needs too many AI passes; choose a smaller target.")
 
 
 def required_scale(source_dims, mode, value, scale):
@@ -997,7 +1018,8 @@ def validate_options(opts, model, src_dims):
         raise ValueError("Unknown target mode")
     target_value = int(opts.get("target_value") or 2048)
     if not 64 <= target_value <= 30000:
-        raise ValueError("Target dimension must be 64 to 30000 pixels")    if target_mode != "scale" and not PIL_OK:
+        raise ValueError("Target dimension must be 64 to 30000 pixels")
+    if target_mode != "scale" and not PIL_OK:
         raise ValueError("Install Pillow to use exact-size targets")
 
     w, h = src_dims
@@ -1140,7 +1162,8 @@ def post_process(job, path, ratio, destination=None):
             raise ValueError("The requested output would exceed the 250 MP limit")
         if (nw, nh) != (w, h):
             log(f"Resizing {w}x{h} to {nw}x{nh}", "info", "pillow", job["id"])
-            im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            resampling = getattr(Image, "Resampling", Image)
+            im = im.resize((nw, nh), resampling.LANCZOS)
         if sharpen:
             log(f"Applying {sharpen}% sharpening", "info", "pillow", job["id"])
             im = im.filter(ImageFilter.UnsharpMask(radius=1.3,
@@ -1297,6 +1320,7 @@ def run_job(job):
                    stage=None)
         if job["status"] == "error":
             STATS["failures"] += 1
+            push_stats()
         log(f"Unexpected problem on {job['name']}: {e}", "error", "job", job["id"])
         log(traceback.format_exc().strip().splitlines()[-1], "error", "job", job["id"])
         push_job(job)
@@ -1327,6 +1351,7 @@ def worker_loop():
         except Exception as exc:
             job.update(status="error", error=str(exc), stage=None)
             STATS["failures"] += 1
+            push_stats()
             log(f"Worker recovered from a job error: {exc}", "error", "queue", job_id)
             push_job(job)
         finally:
@@ -1821,6 +1846,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log(f"Rejected {orig}: {ext or 'no extension'} is not a supported image",
                     "warn", "upload")
                 continue
+            if not PIL_OK and ext not in ENGINE_NATIVE_EXT:
+                log(f"Rejected {orig}: {ext.upper()} needs Pillow. Install it with 'pip install pillow'.",
+                    "warn", "upload")
+                continue
             job_id = uuid.uuid4().hex
             stored = f"{job_id}{ext}"
             dest = UPLOAD_DIR / stored
@@ -1828,6 +1857,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log(f"Rejected {orig}: file exceeds {MAX_UPLOAD_MB} MB", "warn", "upload")
                 continue
             dest.write_bytes(payload)
+            animated = False
+            if PIL_OK:
+                try:
+                    with Image.open(dest) as check:
+                        animated = bool(getattr(check, "is_animated", False))
+                        check.verify()
+                except Exception as exc:
+                    dest.unlink(missing_ok=True)
+                    log(f"Rejected {orig}: Pillow could not decode this image ({exc})", "warn", "upload")
+                    continue
             dims = image_size(dest)
             if not dims or dims[0] <= 0 or dims[1] <= 0:
                 dest.unlink(missing_ok=True)
@@ -1846,6 +1885,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "thumb": thumb.name if made else None,
                 "status": "ready", "progress": 0, "stage": None, "error": None,
                 "created": time.time(), "model": None, "model_name": None,
+                "animated": animated,
                 "scale": None, "format": None, "out_name": None, "out_dims": None,
                 "out_size": None, "out_thumb": None, "seconds": None, "command": None,
             }
@@ -1853,6 +1893,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 JOBS[job_id] = job
             size_txt = f"{dims[0]}x{dims[1]}" if dims else "unknown size"
             log(f"Received {orig} ({size_txt}, {human_bytes(job['src_size'])})", "ok", "upload")
+            if animated:
+                log(f"{orig} is animated. Only its first frame will be processed; animation is not preserved.",
+                    "warn", "upload", job_id)
             push_job(job)
             created.append(public_job(job))
 
@@ -1996,7 +2039,8 @@ BANNER = r"""
 
 
 def main():
-    ensure_dirs()    try:
+    ensure_dirs()
+    try:
         LOG_PATH.write_text("", encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
@@ -2995,7 +3039,8 @@ input[type=range]{accent-color:var(--amber);}
 <g id="i-library"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></g>
 <g id="i-machine"><rect x="3" y="4" width="18" height="15" rx="2"/><path d="M8 22h8M12 19v3M7 9h4M7 12h7"/></g>
 <g id="i-guide"><path d="M12 7v14M3 18V5a2 2 0 0 1 2-2h4a3 3 0 0 1 3 3 3 3 0 0 1 3-3h4a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2h-4a3 3 0 0 0-3 1 3 3 0 0 0-3-1H5a2 2 0 0 1-2-2Z"/></g>
-<g id="i-settings"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.89l.05.05-1.8 1.8-.05-.05A1.7 1.7 0 0 0 16.05 18l-.05.02V21h-2.6v-.08A1.7 1.7 0 0 0 12 20a1.7 1.7 0 0 0-1.4.92V21H8v-2.98A1.7 1.7 0 0 0 6.1 18l-.05.05-1.8-1.8.05-.05A1.7 1.7 0 0 0 4.6 15l-.02-.05H2v-2.6h2.58A1.7 1.7 0 0 0 4.6 10l-.05-.05 1.8-1.8.05.05A1.7 1.7 0 0 0 8 8.1V5h2.6v.1a1.7 1.7 0 0 0 2.8 0V5H16v3.1a1.7 1.7 0 0 0 1.6.1l.05-.05 1.8 1.8-.05.05a1.7 1.7 0 0 0-.3 1.9l.02.05H22v2.6h-2.58Z" transform="translate(0 -1) scale(.95) translate(.63 .63)"/></g><g id="i-upload"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></g>
+<g id="i-settings"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.89l.05.05-1.8 1.8-.05-.05A1.7 1.7 0 0 0 16.05 18l-.05.02V21h-2.6v-.08A1.7 1.7 0 0 0 12 20a1.7 1.7 0 0 0-1.4.92V21H8v-2.98A1.7 1.7 0 0 0 6.1 18l-.05.05-1.8-1.8.05-.05A1.7 1.7 0 0 0 4.6 15l-.02-.05H2v-2.6h2.58A1.7 1.7 0 0 0 4.6 10l-.05-.05 1.8-1.8.05.05A1.7 1.7 0 0 0 8 8.1V5h2.6v.1a1.7 1.7 0 0 0 2.8 0V5H16v3.1a1.7 1.7 0 0 0 1.6.1l.05-.05 1.8 1.8-.05.05a1.7 1.7 0 0 0-.3 1.9l.02.05H22v2.6h-2.58Z" transform="translate(0 -1) scale(.95) translate(.63 .63)"/></g>
+<g id="i-upload"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></g>
 <g id="i-download"><path d="M12 4v12m0 0-5-5m5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></g>
 <g id="i-play"><path d="m8 5 11 7-11 7V5Z"/></g>
 <g id="i-stop"><rect x="6" y="6" width="12" height="12" rx="2"/></g>
@@ -3601,6 +3646,7 @@ function connect(){
 }
 function handleEvent(kind, data){
   if(kind === "hello"){ applyState(data); loadLog(); return; }
+  if(kind === "resync"){ api("/api/state").then(applyState); loadLog(); return; }
   if(kind === "log"){ addLog(data); return; }
   if(kind === "engine"){ S.engine = data; renderEngine(); renderModelList(); return; }
   if(kind === "stats"){ S.stats = data; renderFigures(); return; }
@@ -3710,7 +3756,16 @@ function renderEngine(){
       o.value = String(g.index); o.textContent = g.index + ": " + g.name;
       sel.appendChild(o);
     });
-    sel.value = S.settings.gpu || "auto";
+  }
+  const requestedGpu = S.settings.gpu || "auto";
+  if(requestedGpu !== "auto" && !gpus.some(g=>String(g.index) === String(requestedGpu))){
+    sel.value = "auto";
+    if(S.settings.gpu !== "auto"){
+      saveSettings({gpu:"auto"});
+      toast("Saved GPU is unavailable", "Safelight switched to automatic GPU selection.", "warn");
+    }
+  } else {
+    sel.value = requestedGpu;
   }
   renderTop();
 }
@@ -3753,7 +3808,7 @@ function suggestModelFor(job){
   const models = S.engine.models || [];
   const name = (job.name||"").toLowerCase();
   const art = /anime|manga|comic|cartoon|illustration|sprite|drawing|lineart/.test(name);
-  const noisy = /noisy|night|low.?light|grain|compressed|jpeg|jpg/.test(name);
+  const noisy = /noisy|grain|low.?light|denois(e|ing)|heavy.?compression|compressed/.test(name);
   let preferred = art ? "realesrgan-x4plus-anime" : noisy ? "realesr-general-wdn-x4v3" : "realesrgan-x4plus";
   if(!models.some(m=>m.id===preferred)) preferred = models[0] && models[0].id;
   if(preferred && preferred !== opts.model){
@@ -3782,6 +3837,29 @@ function renderLadder(){
   renderProjection();
 }
 
+function estimatePasses(native, target){
+  native = [...new Set((native || []).map(Number).filter(x=>x >= 2))].sort((a,b)=>a-b);
+  if(!native.length) return [];
+  target = Math.max(2, Math.ceil(Number(target) || 2));
+  let frontier = new Map([[1, []]]);
+  for(let depth=0; depth<16; depth++){
+    const next = new Map(), found = [];
+    for(const [product, path] of frontier){
+      for(const factor of native){
+        const reached = product * factor, candidate = path.concat(factor);
+        if(reached >= target) found.push({reached, path:candidate});
+        else if(!next.has(reached)) next.set(reached, candidate);
+      }
+    }
+    if(found.length){
+      found.sort((a,b)=>a.reached-b.reached);
+      return found[0].path;
+    }
+    frontier = next;
+    if(!frontier.size) break;
+  }
+  return [];
+}
 function renderProjection(){
   const j = S.jobs.find(x=> x.id === selected);
   const box = $("#projection"), m = currentModel();
@@ -3808,11 +3886,17 @@ function renderProjection(){
   const rough = Math.round(nw*nh*(opts.format === "png" ? 2.1 : opts.format === "webp" ? 0.42 : 0.48));
   let sub = note + mp.toFixed(1) + " MP, roughly " + fmtBytes(rough) + " as "
     + opts.format.toUpperCase() + ".";
-  if(m && !m.scales.includes(opts.scale) && opts.target_mode === "scale"){
-    const passes = Math.max(1,Math.ceil(Math.log(opts.scale)/Math.log(Math.max(...m.scales))));
-    sub += passes > 1 ? " " + m.name + " runs " + passes + " times to reach this."
-      : " Resized from the model's native output.";
-    box.classList.add("warn");
+  if(m){
+    const wanted = opts.target_mode === "scale" ? opts.scale
+      : Math.max(2, Math.ceil(Math.max(nw / w, nh / h)));
+    const plan = estimatePasses(m.scales || [], wanted);
+    if(plan.length){
+      const reached = plan.reduce((a,b)=>a*b,1);
+      sub += " " + m.name + " uses " + plan.length + " AI pass"
+        + (plan.length === 1 ? "" : "es") + " (" + plan.join(" × ") + ").";
+      if(reached !== wanted) sub += " A final resample lands on the exact requested size.";
+      if(plan.length > 2 || reached > wanted) box.classList.add("warn");
+    }
   }
   if(mp > 250){ sub += " This exceeds the 250 MP output limit."; box.classList.add("warn"); }
   else if(mp > 120){ sub += " That is very large and may take a long time."; box.classList.add("warn"); }
@@ -3994,7 +4078,8 @@ function fitView(){
 function zoomAt(f, cx, cy){
   const nz = Math.min(24, Math.max(.02, V.z*f));
   V.x = cx - (cx - V.x)*(nz/V.z);
-  V.y = cy - (cy - V.y)*(nz/V.z);  V.z = nz; V.fit = false; layout();
+  V.y = cy - (cy - V.y)*(nz/V.z);
+  V.z = nz; V.fit = false; layout();
 }
 function centerZoom(f){ const r = table.getBoundingClientRect(); zoomAt(f, r.width/2, r.height/2); }
 function zoomTo(z){
