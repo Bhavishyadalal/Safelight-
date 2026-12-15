@@ -46,7 +46,7 @@ if not launch_url["value"]:
     raise RuntimeError("Safelight local server did not start. Check safelight_data/session.log.")
 
 webview.create_window(
-    "Safelight 4.3 — AMOLED Image Studio",
+    "Safelight 4.4 — AMOLED Image Studio",
     launch_url["value"],
     width=1500, height=960, min_size=(900, 640),
     background_color="#050607",
