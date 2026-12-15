@@ -27,3 +27,7 @@ Keep the whole app folder writable. Do not run it from a protected Program Files
 - Windows builds must be produced on Windows. The GitHub Actions workflow can build it for you.
 - The first launch may take longer while the engine is downloaded.
 - The EXE is not code-signed, so Windows SmartScreen may show an unfamiliar-app warning.
+
+
+## One-click build kit
+From the extracted repository root, double-click `BUILD_SAFELIGHT_EXE.bat`. It invokes the Windows build script in this folder and creates the portable desktop application under `desktop\dist\Safelight`.
