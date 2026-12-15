@@ -991,8 +991,9 @@ def validate_options(opts, model, src_dims):
     scale = int(opts.get("scale") or 4)
     if scale not in (2, 3, 4, 6, 8, 12, 16):
         raise ValueError("Unsupported scale")
-    if scale not in model["scales"] and not PIL_OK:
-        raise ValueError("This model needs Pillow for non-native scale factors")
+    _, scale_ratio = plan_passes(model, scale)
+    if abs(scale_ratio - 1.0) > 0.00001 and not PIL_OK:
+        raise ValueError("This scale needs Pillow for its final exact-size resample")
     fmt = opts.get("format", "png")
     if fmt not in ("png", "jpg", "webp"):
         raise ValueError("Unsupported output format")
