@@ -1,11 +1,16 @@
-name: Build Safelight Windows EXE
+name: Build Safelight 4.4 Windows packages
 on:
   workflow_dispatch:
   push:
     paths:
       - "Safelight_AMOLED_4.3.py"
       - "desktop/**"
+      - "BUILD_SAFELIGHT_EXE.bat"
       - ".github/workflows/build-windows-exe.yml"
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -17,6 +22,8 @@ jobs:
         with:
           python-version: "3.11"
           architecture: "x64"
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
       - name: Install build requirements
         run: |
           python -m pip install --upgrade pip
@@ -25,24 +32,27 @@ jobs:
         working-directory: desktop
         run: |
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name Safelight --add-data "../Safelight_AMOLED_4.3.py;." --collect-all webview --collect-all clr_loader SafelightDesktop.py
+      - name: Build Windows installer
+        working-directory: desktop
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" Safelight-Setup.iss'
       - name: Create portable ZIP
         shell: pwsh
-        run: |
-          Compress-Archive -Path "desktop/dist/Safelight/*" -DestinationPath "Safelight-4.3.0-Windows-x64.zip" -Force
+        run: Compress-Archive -Path "desktop/dist/Safelight/*" -DestinationPath "Safelight-4.4.0-Portable-Windows-x64.zip" -Force
       - name: Create complete source build kit
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "Safelight-4.3.0-Build-Kit/desktop" | Out-Null
-          Copy-Item "Safelight_AMOLED_4.3.py" "Safelight-4.3.0-Build-Kit/"
-          Copy-Item "BUILD_SAFELIGHT_EXE.bat" "Safelight-4.3.0-Build-Kit/"
-          Copy-Item "desktop/*" "Safelight-4.3.0-Build-Kit/desktop/" -Recurse -Force
-          Compress-Archive -Path "Safelight-4.3.0-Build-Kit/*" -DestinationPath "Safelight-4.3.0-Build-Kit.zip" -Force
-      - name: Upload build
+          New-Item -ItemType Directory -Force -Path "Safelight-4.4.0-Source-Kit/desktop" | Out-Null
+          Copy-Item "Safelight_AMOLED_4.3.py" "Safelight-4.4.0-Source-Kit/"
+          Copy-Item "BUILD_SAFELIGHT_EXE.bat" "Safelight-4.4.0-Source-Kit/"
+          Copy-Item "desktop/*" "Safelight-4.4.0-Source-Kit/desktop/" -Recurse -Force
+          Compress-Archive -Path "Safelight-4.4.0-Source-Kit/*" -DestinationPath "Safelight-4.4.0-Source-Kit.zip" -Force
+      - name: Upload all packages
         uses: actions/upload-artifact@v4
         with:
-          name: Safelight-4.3.0-Windows-x64
+          name: Safelight-4.4.0-Windows-x64
           path: |
-            Safelight-4.3.0-Windows-x64.zip
-            Safelight-4.3.0-Build-Kit.zip
+            Safelight-4.4.0-Portable-Windows-x64.zip
+            desktop/dist-installer/Safelight-4.4.0-Setup-x64.exe
+            Safelight-4.4.0-Source-Kit.zip
           if-no-files-found: error
           retention-days: 30
